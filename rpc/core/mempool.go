@@ -36,18 +36,41 @@ func (env *Environment) BroadcastTxAsync(_ *rpctypes.Context, tx types.Tx) (*cty
 // the transaction result.
 // More: https://docs.cometbft.com/v0.38.x/rpc/#/Tx/broadcast_tx_sync
 func (env *Environment) BroadcastTxSync(ctx *rpctypes.Context, tx types.Tx) (*ctypes.ResultBroadcastTx, error) {
+	startTime := time.Now()
+	txHash := tx.Hash()
+	env.Logger.Info("[PERF] BroadcastTxSync started",
+		"tx_hash", fmt.Sprintf("%X", txHash),
+		"timestamp", startTime.UnixNano())
+
 	if env.MempoolReactor.WaitSync() {
 		return nil, ErrEndpointClosedCatchingUp
 	}
 
+	beforeCheckTxTime := time.Now()
+	env.Logger.Info("[PERF] Before CheckTx (mempool validation)",
+		"tx_hash", fmt.Sprintf("%X", txHash),
+		"timestamp", beforeCheckTxTime.UnixNano(),
+		"elapsed_ms", beforeCheckTxTime.Sub(startTime).Milliseconds())
+
 	resCh := make(chan *abci.ResponseCheckTx, 1)
 	err := env.Mempool.CheckTx(tx, func(res *abci.ResponseCheckTx) {
+		callbackTime := time.Now()
+		env.Logger.Info("[PERF] CheckTx callback received",
+			"tx_hash", fmt.Sprintf("%X", txHash),
+			"timestamp", callbackTime.UnixNano(),
+			"checktx_ms", callbackTime.Sub(beforeCheckTxTime).Milliseconds(),
+			"code", res.Code,
+			"log", res.Log)
 		select {
 		case <-ctx.Context().Done():
 		case resCh <- res:
 		}
 	}, mempl.TxInfo{})
 	if err != nil {
+		env.Logger.Error("[PERF] CheckTx failed",
+			"tx_hash", fmt.Sprintf("%X", txHash),
+			"error", err,
+			"elapsed_ms", time.Since(startTime).Milliseconds())
 		return nil, err
 	}
 
@@ -55,12 +78,18 @@ func (env *Environment) BroadcastTxSync(ctx *rpctypes.Context, tx types.Tx) (*ct
 	case <-ctx.Context().Done():
 		return nil, fmt.Errorf("broadcast confirmation not received: %w", ctx.Context().Err())
 	case res := <-resCh:
+		afterCheckTxTime := time.Now()
+		env.Logger.Info("[PERF] BroadcastTxSync completed",
+			"tx_hash", fmt.Sprintf("%X", txHash),
+			"timestamp", afterCheckTxTime.UnixNano(),
+			"total_elapsed_ms", afterCheckTxTime.Sub(startTime).Milliseconds(),
+			"code", res.Code)
 		return &ctypes.ResultBroadcastTx{
 			Code:      res.Code,
 			Data:      res.Data,
 			Log:       res.Log,
 			Codespace: res.Codespace,
-			Hash:      tx.Hash(),
+			Hash:      txHash,
 		}, nil
 	}
 }
